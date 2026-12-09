@@ -1,11 +1,32 @@
-<div align="center">
+# Lomba Ketik Satwa
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Game mengetik online multipemain dengan animasi balapan hewan real-time (WebSockets + Canvas2D).
 
-  <h1>Built with AI Studio</h2>
+## Fitur Utama
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **4 Karakter Satwa**: *Si Kancil*, *Kilat Cheetah*, *Kelinci Lincah*, dan *Roket Kura* dengan animasi lari & efek turbo saat kombo menyala.
+- **Mode Multipemain Real-Time**: **Balap Cepat** (langsung bertanding dengan pemain lain/bot), **Buat Ruang** (dapatkan kode ruang untuk dibagikan ke teman), dan **Gabung Ruang**.
+- **Pilihan Bahasa & Jarak**: Mendukung teks Bahasa Indonesia dan English dengan jarak *Pendek*, *Standar*, dan *Maraton*.
+- **Statistik & Podium**: Menghitung KPM (WPM), akurasi, kombo, suara efek ketikan, serta menyimpan rekor pribadi di browser.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Menjalankan Secara Lokal
 
-</div>
+```bash
+npm install
+npm run dev
+```
+
+Buka `http://localhost:3000` di browser Anda.
+
+## Build Produksi & Tes
+
+```bash
+npm run build
+npm start
+```
+
+Untuk menjalankan unit test logika game:
+
+```bash
+npx tsx --test src/game/typingEngine.test.ts src/game/roomManager.test.ts
+```

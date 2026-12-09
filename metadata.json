@@ -1,0 +1,6 @@
+{
+  "name": "Lomba Ketik Satwa",
+  "description": "Game mengetik online multipemain dengan animasi balapan hewan yang seru dan real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
