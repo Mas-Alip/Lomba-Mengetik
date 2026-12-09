@@ -1,12 +1,12 @@
 {
-  "projectId": "atlantean-ivy-dc43l",
-  "appId": "1:574187479390:web:c3980d73b6b828eb2fafcf",
-  "apiKey": "AIzaSyDOE16O6pHIIkJPu5g7W6pQ7yZPv55D1t4",
-  "authDomain": "atlantean-ivy-dc43l.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-lombaketiksatwa-5aab98bd-d84c-4ac2-a765-f43e901f09ca",
-  "storageBucket": "atlantean-ivy-dc43l.firebasestorage.app",
-  "messagingSenderId": "574187479390",
+  "projectId": "gemini-project-d8ad2",
+  "appId": "TEMPEL_APP_ID_ANDA",
+  "apiKey": "TEMPEL_API_KEY_ANDA",
+  "authDomain": "gemini-project-d8ad2.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "gemini-project-d8ad2.firebasestorage.app",
+  "messagingSenderId": "145628472835",
   "measurementId": "",
-  "oAuthClientId": "574187479390-56s5nnlemgpfo7cmrimee5d871htfcvq.apps.googleusercontent.com",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
