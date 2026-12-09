@@ -1,3 +1,5 @@
+import { User } from 'firebase/auth';
+import { LogIn, LogOut, Trophy } from 'lucide-react';
 import { ANIMALS } from '../game/prompts';
 import { AnimalId, PersonalRecord, RaceDistance, RaceLanguage } from '../game/types';
 import { AnimalPortrait } from './AnimalPortrait';
@@ -5,6 +7,11 @@ import { AnimalPortrait } from './AnimalPortrait';
 export type StartMode = 'quick' | 'create' | 'join';
 
 interface TitleScreenProps {
+  user: User | null;
+  authReady: boolean;
+  onSignIn: () => void;
+  onSignOut: () => void;
+  onOpenLeaderboard: () => void;
   playerName: string;
   onPlayerNameChange: (val: string) => void;
   selectedAnimal: AnimalId;
@@ -24,6 +31,11 @@ interface TitleScreenProps {
 }
 
 export function TitleScreen({
+  user,
+  authReady,
+  onSignIn,
+  onSignOut,
+  onOpenLeaderboard,
   playerName,
   onPlayerNameChange,
   selectedAnimal,
@@ -46,10 +58,12 @@ export function TitleScreen({
     onStart();
   };
 
+  const needsLoginForMode = (mode === 'create' || mode === 'join') && !user;
+
   return (
     <div className="relative z-10 flex flex-col justify-between min-h-screen w-full px-4 py-5 sm:px-8 sm:py-6 pointer-events-none">
-      {/* Top Negative-Space Title Emblem */}
-      <div className="max-w-5xl w-full mx-auto flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 pt-1">
+      {/* Top Negative-Space Title Emblem & Auth Controls */}
+      <div className="max-w-5xl w-full mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
         <div className="pointer-events-auto">
           <div className="inline-flex items-center gap-3 bg-[#102E1C]/90 px-4 py-2.5 rounded-2xl border border-white/15 shadow-lg">
             <svg viewBox="0 0 44 44" className="w-10 h-10 shrink-0" aria-hidden="true">
@@ -74,19 +88,52 @@ export function TitleScreen({
           </div>
         </div>
 
-        {record.racesCompleted > 0 && (
-          <div className="pointer-events-auto bg-[#102E1C]/90 px-4 py-2.5 rounded-xl border border-white/15 text-[#FAF6EE] text-xs sm:text-sm tabular-nums flex items-center gap-3 self-start sm:self-auto">
-            <span>
-              Rekor: <strong className="text-[#FBBF24]">{record.bestWpm} KPM</strong>
-            </span>
-            <span aria-hidden="true" className="text-white/40">
-              ·
-            </span>
-            <span>
-              Menang: <strong>{record.wins}</strong> / {record.racesCompleted}
-            </span>
-          </div>
-        )}
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {record.racesCompleted > 0 && (
+            <div className="bg-[#102E1C]/90 px-3.5 py-2 rounded-xl border border-white/15 text-[#FAF6EE] text-xs sm:text-sm tabular-nums flex items-center gap-2.5">
+              <span>
+                Rekor: <strong className="text-[#FBBF24]">{record.bestWpm} KPM</strong>
+              </span>
+              <span aria-hidden="true" className="text-white/40">
+                ·
+              </span>
+              <span>
+                Menang: <strong>{record.wins}</strong>/{record.racesCompleted}
+              </span>
+            </div>
+          )}
+
+          {authReady && user ? (
+            <>
+              <button
+                type="button"
+                onClick={onOpenLeaderboard}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FAF6EE] hover:bg-[#EFE7D6] text-[#17201B] text-xs sm:text-sm font-semibold border border-[#164229] shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Trophy className="w-4 h-4 text-[#D97706]" aria-hidden="true" />
+                <span>Papan Skor</span>
+              </button>
+              <button
+                type="button"
+                onClick={onSignOut}
+                aria-label="Keluar akun Google"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#102E1C]/90 hover:bg-[#1A442B] text-[#FAF6EE] text-xs sm:text-sm font-medium border border-white/15 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-4 h-4" aria-hidden="true" />
+                <span>Keluar</span>
+              </button>
+            </>
+          ) : authReady ? (
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#FAF6EE] hover:bg-[#EFE7D6] text-[#17201B] text-xs sm:text-sm font-bold border border-[#164229] shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-4 h-4 text-[#174D2E]" aria-hidden="true" />
+              <span>Masuk dengan Google</span>
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {/* Main Setup Card */}
@@ -103,7 +150,7 @@ export function TitleScreen({
           >
             {(
               [
-                { id: 'quick', label: 'Balap Cepat' },
+                { id: 'quick', label: user ? 'Balap Online' : 'Balap Cepat' },
                 { id: 'create', label: 'Buat Ruang' },
                 { id: 'join', label: 'Gabung Ruang' },
               ] as const
@@ -114,7 +161,7 @@ export function TitleScreen({
                 role="tab"
                 aria-selected={mode === item.id}
                 onClick={() => onModeChange(item.id)}
-                className={`py-2 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`py-2 px-2 sm:px-3 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   mode === item.id
                     ? 'bg-[#174D2E] text-[#FAF6EE] shadow-sm'
                     : 'text-[#37473E] hover:text-[#17201B]'
@@ -244,6 +291,12 @@ export function TitleScreen({
             </div>
           </div>
 
+          {needsLoginForMode && (
+            <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-[#FEF3C7] border border-[#F59E0B] text-xs sm:text-sm font-medium text-[#92400E]">
+              Mode Ruang Online membutuhkan akun Google agar balapan Anda tersinkronisasi antar perangkat.
+            </div>
+          )}
+
           {errorMessage && (
             <div
               role="alert"
@@ -262,18 +315,22 @@ export function TitleScreen({
           >
             {connecting
               ? 'Menghubungkan ke Arena...'
-              : mode === 'create'
-                ? 'Buat Ruang Balapan'
-                : mode === 'join'
-                  ? 'Gabung ke Ruang'
-                  : 'Mulai Balapan Sekarang'}
+              : needsLoginForMode
+                ? 'Masuk Google & Lanjutkan'
+                : mode === 'create'
+                  ? 'Buat Ruang Balapan'
+                  : mode === 'join'
+                    ? 'Gabung ke Ruang'
+                    : user
+                      ? 'Cari Lawan Online'
+                      : 'Mulai Balapan Sekarang'}
           </button>
         </form>
       </div>
 
       {/* Bottom Safe-Margin Control Hint */}
       <div className="text-center text-xs text-[#E5F2EA]/90 font-medium pb-1">
-        Ketik Kata Sesuai Layar · Spasi Lanjut Kata · Esc Jeda · M Bisukan Suara
+        Ketik Kata · Spasi Lanjut Kata · Esc Jeda · Masuk Google untuk Ruang Online
       </div>
     </div>
   );

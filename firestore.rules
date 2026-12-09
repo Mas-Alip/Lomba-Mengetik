@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 16 && code.matches('^[A-Z0-9-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidAnimal(animal) {
+      return animal in ['kancil', 'cheetah', 'kelinci', 'kurakura'];
+    }
+
+    function isValidRoom(data) {
+      return data.keys().hasAll([
+        'roomCode', 'hostId', 'hostName', 'isPrivate', 'phase',
+        'language', 'distance', 'prompt', 'countdownEndsAtMs',
+        'raceStartAtMs', 'racerCount', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'roomCode', 'hostId', 'hostName', 'isPrivate', 'phase',
+        'language', 'distance', 'prompt', 'countdownEndsAtMs',
+        'raceStartAtMs', 'racerCount', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidRoomCode(data.roomCode) &&
+      isValidId(data.hostId) &&
+      data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 32 &&
+      data.isPrivate is bool &&
+      data.phase in ['lobby', 'countdown', 'racing', 'finished'] &&
+      data.language in ['id', 'en'] &&
+      data.distance in ['pendek', 'standar', 'maraton'] &&
+      data.prompt is string && data.prompt.size() >= 5 && data.prompt.size() <= 600 &&
+      data.countdownEndsAtMs is number && data.countdownEndsAtMs >= 0 &&
+      data.raceStartAtMs is number && data.raceStartAtMs >= 0 &&
+      data.racerCount is int && data.racerCount >= 1 && data.racerCount <= 4 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidRacer(data) {
+      return data.keys().hasAll([
+        'racerId', 'roomCode', 'name', 'animal', 'isHost',
+        'progress', 'wpm', 'accuracy', 'combo', 'finishedRank',
+        'finishTimeMs', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'racerId', 'roomCode', 'name', 'animal', 'isHost',
+        'progress', 'wpm', 'accuracy', 'combo', 'finishedRank',
+        'finishTimeMs', 'updatedAt'
+      ]) &&
+      isValidId(data.racerId) &&
+      isValidRoomCode(data.roomCode) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 32 &&
+      isValidAnimal(data.animal) &&
+      data.isHost is bool &&
+      data.progress is number && data.progress >= 0 && data.progress <= 1 &&
+      data.wpm is number && data.wpm >= 0 && data.wpm <= 260 &&
+      data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 100 &&
+      data.combo is int && data.combo >= 0 && data.combo <= 1000 &&
+      (data.finishedRank == null || (data.finishedRank is int && data.finishedRank >= 1 && data.finishedRank <= 4)) &&
+      (data.finishTimeMs == null || (data.finishTimeMs is number && data.finishTimeMs >= 0 && data.finishTimeMs <= 3600000)) &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboard(data) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'animal', 'bestWpm',
+        'bestAccuracy', 'wins', 'racesCompleted', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'displayName', 'animal', 'bestWpm',
+        'bestAccuracy', 'wins', 'racesCompleted', 'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32 &&
+      isValidAnimal(data.animal) &&
+      data.bestWpm is number && data.bestWpm >= 0 && data.bestWpm <= 260 &&
+      data.bestAccuracy is number && data.bestAccuracy >= 0 && data.bestAccuracy <= 100 &&
+      data.wins is int && data.wins >= 0 && data.wins <= 100000 &&
+      data.racesCompleted is int && data.racesCompleted >= 1 && data.racesCompleted <= 100000 &&
+      data.updatedAt is timestamp;
+    }
+
+    match /rooms/{roomCode} {
+      allow get: if isSignedIn() && isValidRoomCode(roomCode);
+      allow list: if isSignedIn() && resource.data.isPrivate == false && resource.data.phase == 'lobby';
+
+      allow create: if isSignedIn() &&
+        isValidRoomCode(roomCode) &&
+        isValidRoom(incoming()) &&
+        incoming().roomCode == roomCode &&
+        incoming().hostId == request.auth.uid &&
+        incoming().phase == 'lobby' &&
+        incoming().racerCount == 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidRoomCode(roomCode) &&
+        isValidRoom(incoming()) &&
+        incoming().roomCode == existing().roomCode &&
+        incoming().hostId == existing().hostId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            existing().hostId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'phase', 'prompt', 'language', 'distance',
+              'countdownEndsAtMs', 'raceStartAtMs', 'racerCount', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().phase == 'lobby' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['racerCount', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidRoomCode(roomCode) && existing().hostId == request.auth.uid;
+
+      match /racers/{racerId} {
+        allow get: if isSignedIn() && isValidRoomCode(roomCode) && isValidId(racerId) &&
+          exists(/databases/$(database)/documents/rooms/$(roomCode));
+        allow list: if isSignedIn() && isValidRoomCode(roomCode) &&
+          exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow create: if isSignedIn() &&
+          isValidRoomCode(roomCode) &&
+          isValidId(racerId) &&
+          racerId == request.auth.uid &&
+          isValidRacer(incoming()) &&
+          incoming().racerId == request.auth.uid &&
+          incoming().roomCode == roomCode &&
+          incoming().progress == 0 &&
+          incoming().finishedRank == null &&
+          incoming().updatedAt == request.time &&
+          (
+            (
+              exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+              get(/databases/$(database)/documents/rooms/$(roomCode)).data.phase == 'lobby'
+            ) ||
+            (
+              existsAfter(/databases/$(database)/documents/rooms/$(roomCode)) &&
+              getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.phase == 'lobby'
+            )
+          );
+
+        allow update: if isSignedIn() &&
+          isValidRoomCode(roomCode) &&
+          isValidId(racerId) &&
+          racerId == request.auth.uid &&
+          isValidRacer(incoming()) &&
+          incoming().racerId == existing().racerId &&
+          incoming().roomCode == existing().roomCode &&
+          incoming().isHost == existing().isHost &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+          (
+            (
+              get(/databases/$(database)/documents/rooms/$(roomCode)).data.phase == 'lobby' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['name', 'animal', 'updatedAt'])
+            ) ||
+            (
+              existing().finishedRank == null &&
+              get(/databases/$(database)/documents/rooms/$(roomCode)).data.phase == 'racing' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'progress', 'wpm', 'accuracy', 'combo', 'finishedRank', 'finishTimeMs', 'updatedAt'
+              ])
+            ) ||
+            (
+              get(/databases/$(database)/documents/rooms/$(roomCode)).data.phase == 'countdown' &&
+              incoming().progress == 0 &&
+              incoming().finishedRank == null &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'progress', 'wpm', 'accuracy', 'combo', 'finishedRank', 'finishTimeMs', 'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isSignedIn() &&
+          isValidRoomCode(roomCode) &&
+          isValidId(racerId) &&
+          (
+            racerId == request.auth.uid ||
+            get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostId == request.auth.uid
+          );
+      }
+    }
+
+    match /leaderboard/{uid} {
+      allow get: if isSignedIn() && isValidId(uid);
+      allow list: if isSignedIn() && resource.data.racesCompleted >= 1;
+
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        uid == request.auth.uid &&
+        isValidLeaderboard(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        uid == request.auth.uid &&
+        isValidLeaderboard(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        incoming().racesCompleted >= existing().racesCompleted &&
+        incoming().wins >= existing().wins;
+    }
+  }
+}

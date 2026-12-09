@@ -1,0 +1,232 @@
+{
+  "entities": {
+    "RaceRoom": {
+      "title": "RaceRoom",
+      "description": "Authoritative multiplayer typing race room stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9-]+$",
+          "description": "Unique human-readable room code."
+        },
+        "hostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the room host."
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Display nickname of the host."
+        },
+        "isPrivate": {
+          "type": "boolean",
+          "description": "Whether the room requires a code to join."
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["lobby", "countdown", "racing", "finished"],
+          "description": "Current lifecycle phase of the race."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["id", "en"],
+          "description": "Prompt language."
+        },
+        "distance": {
+          "type": "string",
+          "enum": ["pendek", "standar", "maraton"],
+          "description": "Race prompt length category."
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 600,
+          "description": "Text prompt all racers must type."
+        },
+        "countdownEndsAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when countdown finishes."
+        },
+        "raceStartAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when racing begins."
+        },
+        "racerCount": {
+          "type": "number",
+          "description": "Number of human racers currently in the room (1-4)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of room creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last room update."
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostId",
+        "hostName",
+        "isPrivate",
+        "phase",
+        "language",
+        "distance",
+        "prompt",
+        "countdownEndsAtMs",
+        "raceStartAtMs",
+        "racerCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomRacer": {
+      "title": "RoomRacer",
+      "description": "Individual authenticated racer state inside a RaceRoom subcollection.",
+      "type": "object",
+      "properties": {
+        "racerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the racer."
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9-]+$",
+          "description": "Parent room code."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Nickname shown on the racetrack."
+        },
+        "animal": {
+          "type": "string",
+          "enum": ["kancil", "cheetah", "kelinci", "kurakura"],
+          "description": "Chosen animal sprite."
+        },
+        "isHost": {
+          "type": "boolean",
+          "description": "Whether this racer is the room host."
+        },
+        "progress": {
+          "type": "number",
+          "description": "Normalized progress from 0 to 1."
+        },
+        "wpm": {
+          "type": "number",
+          "description": "Words per minute (0-260)."
+        },
+        "accuracy": {
+          "type": "number",
+          "description": "Accuracy percentage (0-100)."
+        },
+        "combo": {
+          "type": "number",
+          "description": "Current consecutive correct character streak."
+        },
+        "finishedRank": {
+          "type": "number",
+          "description": "Finish rank (1-4) or null if still racing."
+        },
+        "finishTimeMs": {
+          "type": "number",
+          "description": "Finish duration in milliseconds or null."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last racer update."
+        }
+      },
+      "required": [
+        "racerId",
+        "roomCode",
+        "name",
+        "animal",
+        "isHost",
+        "progress",
+        "wpm",
+        "accuracy",
+        "combo",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public top-speed record per verified user (without PII).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "animal": {
+          "type": "string",
+          "enum": ["kancil", "cheetah", "kelinci", "kurakura"]
+        },
+        "bestWpm": {
+          "type": "number"
+        },
+        "bestAccuracy": {
+          "type": "number"
+        },
+        "wins": {
+          "type": "number"
+        },
+        "racesCompleted": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "animal",
+        "bestWpm",
+        "bestAccuracy",
+        "wins",
+        "racesCompleted",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/RaceRoom" },
+      "description": "Multiplayer race rooms keyed by room code."
+    },
+    "/rooms/{roomCode}/racers/{racerId}": {
+      "schema": { "$ref": "#/entities/RoomRacer" },
+      "description": "Real-time progress and animal selection of each player in a room."
+    },
+    "/leaderboard/{uid}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Cross-device player personal best WPM and wins."
+    }
+  }
+}

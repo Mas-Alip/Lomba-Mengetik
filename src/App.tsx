@@ -1,9 +1,29 @@
+import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LeaderboardModal } from './components/LeaderboardModal';
 import { LobbyModal } from './components/LobbyModal';
 import { RaceTrackCanvas } from './components/RaceTrackCanvas';
 import { PauseModal, ResultsModal } from './components/ResultsModal';
 import { StartMode, TitleScreen } from './components/TitleScreen';
 import { TypingArena } from './components/TypingArena';
+import { auth, googleProvider } from './firebase';
+import { computeBotRacers, mergeAndRankRacers } from './game/botSimulation';
+import {
+  createFirestoreRoom,
+  findOrCreateQuickOnlineRoom,
+  FirestoreRoomDoc,
+  hostBeginRacing,
+  hostStartCountdown,
+  hostStartRematch,
+  joinFirestoreRoom,
+  leaveFirestoreRoom,
+  pushMyRacerProgress,
+  resetRacerForCountdown,
+  saveLeaderboardScore,
+  subscribeToFirestoreRoom,
+  updateLobbyRacer,
+} from './game/firestoreRaceService';
+import { getRacePrompt, SPRINT_TEST_PROMPT } from './game/prompts';
 import {
   applyInputChange,
   calculateAccuracy,
@@ -18,13 +38,12 @@ import {
 } from './game/typingEngine';
 import {
   AnimalId,
-  ClientMessage,
   GameShellState,
   PersonalRecord,
   RaceDistance,
   RaceLanguage,
+  RacerState,
   RoomSnapshot,
-  ServerMessage,
 } from './game/types';
 import { soundEngine } from './utils/sound';
 import {
@@ -34,8 +53,23 @@ import {
   saveRaceOutcome,
 } from './utils/storage';
 
+interface ActiveLocalRace {
+  roomCode: string;
+  phase: 'countdown' | 'racing' | 'finished';
+  language: RaceLanguage;
+  distance: RaceDistance;
+  prompt: string;
+  countdownEndsAtMs: number;
+  raceStartAtMs: number | null;
+  humanRacer: RacerState;
+  sprintTest: boolean;
+}
+
 export default function App() {
   const initialPrefs = useMemo(() => loadPlayerPrefs(), []);
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
   const [playerName, setPlayerName] = useState(initialPrefs.name);
   const [selectedAnimal, setSelectedAnimal] = useState<AnimalId>(initialPrefs.animal);
   const [muted, setMuted] = useState(initialPrefs.muted);
@@ -46,25 +80,29 @@ export default function App() {
   const [distance, setDistance] = useState<RaceDistance>('standar');
   const [record, setRecord] = useState<PersonalRecord>(() => loadPersonalRecord());
 
-  const [playerId, setPlayerId] = useState<string | null>(null);
-  const [room, setRoom] = useState<RoomSnapshot | null>(null);
+  const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
+
+  // Active race state: either Firestore roomCode OR local solo race
+  const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
+  const [firestoreRoom, setFirestoreRoom] = useState<FirestoreRoomDoc | null>(null);
+  const [firestoreHumans, setFirestoreHumans] = useState<RacerState[]>([]);
+  const [localRace, setLocalRace] = useState<ActiveLocalRace | null>(null);
 
   const [typingSession, setTypingSession] = useState<TypingSessionState>(() =>
     createTypingSession(''),
   );
   const [nowTick, setNowTick] = useState(() => Date.now());
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const pendingMsgRef = useRef<ClientMessage | null>(null);
   const prevPromptRef = useRef<string>('');
   const prevPhaseRef = useRef<string>('');
   const prevCountdownRef = useRef<number>(-1);
   const outcomeSavedRef = useRef<boolean>(false);
+  const lastProgressSyncRef = useRef<number>(0);
+  const hostBeginSentRef = useRef<string>('');
 
-  // Check URL parameters (?autostart=1 & ?sprint=1)
   const urlFlags = useMemo(() => {
     if (typeof window === 'undefined') {
       return { autostart: false, sprintTest: false };
@@ -76,90 +114,182 @@ export default function App() {
     };
   }, []);
 
-  // Sync mute state
+  // Auth readiness listener
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser?.displayName && initialPrefs.name === 'Pembalap') {
+        setPlayerName(nextUser.displayName.split(' ')[0].slice(0, 20));
+      }
+    });
+    return unsub;
+  }, [initialPrefs.name]);
+
+  // Sync mute & profile prefs
   useEffect(() => {
     soundEngine.setMuted(muted);
     savePlayerPrefs({ name: playerName, animal: selectedAnimal, muted });
   }, [muted, playerName, selectedAnimal]);
 
-  // Determine overall Game Shell State and mirror to document.body.dataset.state
-  const localFinished = typingSession.finishedAtMs !== null;
-  const shellState: GameShellState = !room
-    ? 'title'
-    : paused
-      ? 'paused'
-      : localFinished || room.phase === 'finished'
-        ? 'gameover'
-        : 'playing';
-
+  // Subscribe to Firestore room & racers subcollection when activeRoomCode is set
   useEffect(() => {
-    document.body.dataset.state = shellState;
-  }, [shellState]);
-
-  const sendWsMessage = useCallback((msg: ClientMessage) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
-      return true;
-    }
-    pendingMsgRef.current = msg;
-    return false;
-  }, []);
-
-  // Connect WebSocket once on mount
-  useEffect(() => {
-    let closedByUnmount = false;
-    let reconnectTimer: number | null = null;
-
-    const connect = () => {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
+    if (!activeRoomCode || !authReady || !user) return;
+    const unsub = subscribeToFirestoreRoom(
+      activeRoomCode,
+      (docRoom) => {
         setConnecting(false);
-        if (pendingMsgRef.current) {
-          ws.send(JSON.stringify(pendingMsgRef.current));
-          pendingMsgRef.current = null;
+        if (!docRoom) {
+          setActiveRoomCode(null);
+          setFirestoreRoom(null);
+          setFirestoreHumans([]);
+          setErrorMessage('Ruang balapan telah ditutup oleh tuan rumah.');
+          return;
         }
-      };
+        setFirestoreRoom(docRoom);
+      },
+      (racers) => {
+        setFirestoreHumans(racers);
+      },
+      (err) => {
+        setConnecting(false);
+        setErrorMessage(err.message);
+      },
+    );
+    return unsub;
+  }, [activeRoomCode, authReady, user]);
 
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data as string) as ServerMessage;
-          if (msg.type === 'welcome') {
-            setPlayerId(msg.playerId);
-          } else if (msg.type === 'room_state') {
-            setConnecting(false);
-            setErrorMessage(null);
-            setRoom(msg.room);
-          } else if (msg.type === 'error') {
-            setConnecting(false);
-            setErrorMessage(msg.message);
-          }
-        } catch {
-          // Ignore malformed frame
-        }
-      };
-
-      ws.onclose = () => {
-        if (closedByUnmount) return;
-        reconnectTimer = window.setTimeout(connect, 1200);
-      };
-    };
-
-    connect();
-
-    return () => {
-      closedByUnmount = true;
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      wsRef.current?.close();
-    };
-  }, []);
-
-  // Reset typing session whenever a new race prompt or countdown begins
+  // 150ms animation & countdown/bot tick while in any active race
+  const inRaceView = Boolean(firestoreRoom || localRace);
   useEffect(() => {
-    if (!room) {
+    if (!inRaceView || paused) return;
+    const id = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 150);
+    return () => window.clearInterval(id);
+  }, [inRaceView, paused]);
+
+  // Host transitions Firestore room from countdown -> racing once timer expires
+  useEffect(() => {
+    if (!firestoreRoom || !user) return;
+    if (
+      firestoreRoom.hostId === user.uid &&
+      firestoreRoom.phase === 'countdown' &&
+      firestoreRoom.countdownEndsAtMs > 0 &&
+      nowTick >= firestoreRoom.countdownEndsAtMs
+    ) {
+      const marker = `${firestoreRoom.roomCode}:${firestoreRoom.countdownEndsAtMs}`;
+      if (hostBeginSentRef.current !== marker) {
+        hostBeginSentRef.current = marker;
+        void hostBeginRacing(firestoreRoom.roomCode);
+      }
+    }
+  }, [firestoreRoom, nowTick, user]);
+
+  // Local solo race countdown -> racing transition
+  useEffect(() => {
+    if (!localRace || localRace.phase !== 'countdown') return;
+    if (nowTick >= localRace.countdownEndsAtMs) {
+      setLocalRace((prev) =>
+        prev && prev.phase === 'countdown'
+          ? { ...prev, phase: 'racing', raceStartAtMs: Date.now() }
+          : prev,
+      );
+    }
+  }, [localRace, nowTick]);
+
+  // Non-host human resets racer doc when entering a rematch countdown
+  const prevRematchCountdownRef = useRef<number>(0);
+  useEffect(() => {
+    if (!firestoreRoom || !user) return;
+    if (
+      firestoreRoom.phase === 'countdown' &&
+      firestoreRoom.countdownEndsAtMs !== prevRematchCountdownRef.current
+    ) {
+      prevRematchCountdownRef.current = firestoreRoom.countdownEndsAtMs;
+      const myDoc = firestoreHumans.find((r) => r.id === user.uid);
+      if (myDoc && (myDoc.progress > 0 || myDoc.finishedRank !== null)) {
+        void resetRacerForCountdown(firestoreRoom.roomCode, user.uid);
+      }
+    }
+  }, [firestoreHumans, firestoreRoom, user]);
+
+  // Build unified RoomSnapshot for rendering Canvas2D & UI
+  const activePlayerId = firestoreRoom ? user?.uid ?? 'local-1' : 'local-1';
+
+  const unifiedRoom: RoomSnapshot | null = useMemo(() => {
+    if (firestoreRoom) {
+      const countdownSeconds =
+        firestoreRoom.phase === 'countdown'
+          ? Math.max(0, Math.ceil((firestoreRoom.countdownEndsAtMs - nowTick) / 1000))
+          : 0;
+
+      const bots =
+        firestoreRoom.phase === 'lobby'
+          ? []
+          : computeBotRacers({
+              roomCode: firestoreRoom.roomCode,
+              humanRacers: firestoreHumans,
+              promptLength: firestoreRoom.prompt.length,
+              raceStartAtMs:
+                firestoreRoom.phase === 'racing' || firestoreRoom.phase === 'finished'
+                  ? firestoreRoom.raceStartAtMs
+                  : null,
+              nowMs: nowTick,
+            });
+
+      const merged =
+        firestoreRoom.phase === 'lobby'
+          ? firestoreHumans
+          : mergeAndRankRacers(firestoreHumans, bots);
+
+      return {
+        roomCode: firestoreRoom.roomCode,
+        isPrivate: firestoreRoom.isPrivate,
+        phase: firestoreRoom.phase,
+        language: firestoreRoom.language,
+        distance: firestoreRoom.distance,
+        prompt: firestoreRoom.prompt,
+        countdownSeconds,
+        raceStartAt: firestoreRoom.raceStartAtMs || null,
+        racers: merged,
+      };
+    }
+
+    if (localRace) {
+      const countdownSeconds =
+        localRace.phase === 'countdown'
+          ? Math.max(0, Math.ceil((localRace.countdownEndsAtMs - nowTick) / 1000))
+          : 0;
+      const bots = computeBotRacers({
+        roomCode: localRace.roomCode,
+        humanRacers: [localRace.humanRacer],
+        promptLength: localRace.prompt.length,
+        raceStartAtMs: localRace.raceStartAtMs,
+        nowMs: nowTick,
+        sprintTest: localRace.sprintTest,
+      });
+      const merged = mergeAndRankRacers([localRace.humanRacer], bots);
+
+      return {
+        roomCode: localRace.roomCode,
+        isPrivate: false,
+        phase: localRace.phase,
+        language: localRace.language,
+        distance: localRace.distance,
+        prompt: localRace.prompt,
+        countdownSeconds,
+        raceStartAt: localRace.raceStartAtMs,
+        racers: merged,
+      };
+    }
+
+    return null;
+  }, [firestoreHumans, firestoreRoom, localRace, nowTick]);
+
+  // Reset typing session and trigger countdown audio cues
+  useEffect(() => {
+    if (!unifiedRoom) {
       prevPromptRef.current = '';
       prevPhaseRef.current = '';
       prevCountdownRef.current = -1;
@@ -167,42 +297,114 @@ export default function App() {
       return;
     }
 
-    // Countdown audio cues
-    if (room.phase === 'countdown' && room.countdownSeconds !== prevCountdownRef.current) {
-      prevCountdownRef.current = room.countdownSeconds;
-      if (room.countdownSeconds > 0) {
+    if (
+      unifiedRoom.phase === 'countdown' &&
+      unifiedRoom.countdownSeconds !== prevCountdownRef.current
+    ) {
+      prevCountdownRef.current = unifiedRoom.countdownSeconds;
+      if (unifiedRoom.countdownSeconds > 0) {
         soundEngine.countdownBeep(false);
       }
     }
 
-    if (room.phase === 'racing' && prevPhaseRef.current !== 'racing') {
+    if (unifiedRoom.phase === 'racing' && prevPhaseRef.current !== 'racing') {
       soundEngine.countdownBeep(true);
     }
 
     const isNewCountdown =
-      room.phase === 'countdown' && prevPhaseRef.current !== 'countdown';
-    if (room.prompt !== prevPromptRef.current || isNewCountdown) {
-      prevPromptRef.current = room.prompt;
+      unifiedRoom.phase === 'countdown' && prevPhaseRef.current !== 'countdown';
+    if (unifiedRoom.prompt !== prevPromptRef.current || isNewCountdown) {
+      prevPromptRef.current = unifiedRoom.prompt;
       outcomeSavedRef.current = false;
       setPaused(false);
-      setTypingSession(createTypingSession(room.prompt));
+      setTypingSession(createTypingSession(unifiedRoom.prompt));
     }
 
-    prevPhaseRef.current = room.phase;
-  }, [room]);
+    prevPhaseRef.current = unifiedRoom.phase;
+  }, [unifiedRoom]);
 
-  // 250ms live WPM timer while racing
+  const localFinished = typingSession.finishedAtMs !== null;
+  const shellState: GameShellState = !unifiedRoom
+    ? 'title'
+    : paused
+      ? 'paused'
+      : localFinished || unifiedRoom.phase === 'finished'
+        ? 'gameover'
+        : 'playing';
+
   useEffect(() => {
-    if (!room || room.phase !== 'racing' || paused || localFinished) return;
-    const id = window.setInterval(() => {
-      setNowTick(Date.now());
-    }, 250);
-    return () => window.clearInterval(id);
-  }, [room, paused, localFinished]);
+    document.body.dataset.state = shellState;
+  }, [shellState]);
 
-  const handleStart = useCallback(() => {
+  const handleSignIn = useCallback(async () => {
     setErrorMessage(null);
-    const cleanName = playerName.trim() || 'Pembalap';
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      return cred.user;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal masuk dengan Google.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setErrorMessage(msg);
+      }
+      return null;
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    await signOut(auth);
+  }, []);
+
+  const startLocalSoloRace = useCallback(
+    (nameOverride?: string) => {
+      const cleanName = (nameOverride ?? playerName).trim().slice(0, 20) || 'Pembalap';
+      const prompt = urlFlags.sprintTest
+        ? SPRINT_TEST_PROMPT
+        : getRacePrompt(language, distance);
+      const countdownMs = urlFlags.sprintTest ? 1000 : 3000;
+
+      setLocalRace({
+        roomCode: 'SOLO-101',
+        phase: 'countdown',
+        language,
+        distance,
+        prompt,
+        countdownEndsAtMs: Date.now() + countdownMs,
+        raceStartAtMs: null,
+        sprintTest: urlFlags.sprintTest,
+        humanRacer: {
+          id: 'local-1',
+          name: cleanName,
+          animal: selectedAnimal,
+          isBot: false,
+          isHost: true,
+          connected: true,
+          progress: 0,
+          wpm: 0,
+          accuracy: 100,
+          combo: 0,
+          turbo: false,
+          finishedRank: null,
+          finishTimeMs: null,
+        },
+      });
+    },
+    [distance, language, playerName, selectedAnimal, urlFlags.sprintTest],
+  );
+
+  const handleStart = useCallback(async () => {
+    setErrorMessage(null);
+    const cleanName = playerName.trim().slice(0, 20) || 'Pembalap';
+
+    if (mode === 'quick' && !user) {
+      startLocalSoloRace(cleanName);
+      return;
+    }
+
+    let activeUser = user;
+    if (!activeUser) {
+      activeUser = await handleSignIn();
+      if (!activeUser) return;
+    }
 
     if (mode === 'join') {
       const code = roomCodeInput.trim().toUpperCase();
@@ -211,76 +413,80 @@ export default function App() {
         return;
       }
       setConnecting(true);
-      sendWsMessage({
-        type: 'join_room',
-        roomCode: code,
-        name: cleanName,
-        animal: selectedAnimal,
-      });
+      try {
+        await joinFirestoreRoom({
+          user: activeUser,
+          roomCode: code,
+          name: cleanName,
+          animal: selectedAnimal,
+        });
+        setActiveRoomCode(code);
+      } catch (err) {
+        setConnecting(false);
+        setErrorMessage(err instanceof Error ? err.message : 'Gagal bergabung ke ruang.');
+      }
       return;
     }
 
     if (mode === 'create') {
       setConnecting(true);
-      sendWsMessage({
-        type: 'create_room',
+      try {
+        const code = await createFirestoreRoom({
+          user: activeUser,
+          name: cleanName,
+          animal: selectedAnimal,
+          isPrivate: true,
+          language,
+          distance,
+        });
+        setActiveRoomCode(code);
+      } catch (err) {
+        setConnecting(false);
+        setErrorMessage(err instanceof Error ? err.message : 'Gagal membuat ruang.');
+      }
+      return;
+    }
+
+    // Quick online match via Firestore
+    setConnecting(true);
+    try {
+      const code = await findOrCreateQuickOnlineRoom({
+        user: activeUser,
         name: cleanName,
         animal: selectedAnimal,
         language,
         distance,
       });
-      return;
+      setActiveRoomCode(code);
+    } catch (err) {
+      setConnecting(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Gagal masuk balap online.');
     }
-
-    setConnecting(true);
-    sendWsMessage({
-      type: 'join_quick',
-      name: cleanName,
-      animal: selectedAnimal,
-      language,
-      distance,
-      sprintTest: urlFlags.sprintTest,
-    });
   }, [
     distance,
+    handleSignIn,
     language,
     mode,
     playerName,
     roomCodeInput,
     selectedAnimal,
-    sendWsMessage,
-    urlFlags.sprintTest,
+    startLocalSoloRace,
+    user,
   ]);
 
-  // ?autostart=1 support
+  // ?autostart=1 support (instant solo race)
   const autostartDoneRef = useRef(false);
   useEffect(() => {
     if (urlFlags.autostart && !autostartDoneRef.current) {
       autostartDoneRef.current = true;
-      setConnecting(true);
-      sendWsMessage({
-        type: 'join_quick',
-        name: playerName.trim() || 'Pembalap',
-        animal: selectedAnimal,
-        language,
-        distance,
-        sprintTest: urlFlags.sprintTest,
-      });
+      startLocalSoloRace();
     }
-  }, [
-    distance,
-    language,
-    playerName,
-    selectedAnimal,
-    sendWsMessage,
-    urlFlags.autostart,
-    urlFlags.sprintTest,
-  ]);
+  }, [startLocalSoloRace, urlFlags.autostart]);
 
-  // Keyboard shortcuts: Escape to pause/resume during race, Enter/Space on Title
+  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (shellState === 'title') {
+      if (shellState === 'title' && !showLeaderboard) {
         const tag = (document.activeElement?.tagName ?? '').toLowerCase();
         if (
           (e.key === 'Enter' || e.key === ' ') &&
@@ -290,12 +496,17 @@ export default function App() {
           tag !== 'button'
         ) {
           e.preventDefault();
-          handleStart();
+          void handleStart();
         }
         return;
       }
 
-      if (e.key === 'Escape' && room && room.phase === 'racing' && !localFinished) {
+      if (
+        e.key === 'Escape' &&
+        unifiedRoom &&
+        unifiedRoom.phase === 'racing' &&
+        !localFinished
+      ) {
         e.preventDefault();
         setPaused((prev) => !prev);
       }
@@ -303,11 +514,11 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleStart, localFinished, room, shellState]);
+  }, [handleStart, localFinished, shellState, showLeaderboard, unifiedRoom]);
 
   const handleTypingChange = useCallback(
     (nextValue: string) => {
-      if (!room || room.phase !== 'racing' || paused) return;
+      if (!unifiedRoom || unifiedRoom.phase !== 'racing' || paused) return;
 
       const now = Date.now();
       const prevCombo = typingSession.combo;
@@ -342,14 +553,50 @@ export default function App() {
         nextSession.totalKeystrokes,
       );
       const liveProgress = calculateProgress(nextSession);
+      const isComplete = result.event === 'race_complete';
+      const finishTimeMs =
+        isComplete && unifiedRoom.raceStartAt
+          ? Math.max(200, now - unifiedRoom.raceStartAt)
+          : isComplete
+            ? elapsedMs
+            : null;
 
-      // Optimistic local state update for 0ms animal motion
-      setRoom((prev) => {
-        if (!prev || !playerId) return prev;
-        return {
-          ...prev,
-          racers: prev.racers.map((r) =>
-            r.id === playerId
+      // Determine rank on completion
+      let computedRank: number | null = null;
+      if (isComplete) {
+        const alreadyFinishedCount = unifiedRoom.racers.filter(
+          (r) => r.id !== activePlayerId && r.finishedRank !== null,
+        ).length;
+        computedRank = Math.min(4, alreadyFinishedCount + 1);
+      }
+
+      if (localRace) {
+        setLocalRace((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: isComplete ? 'finished' : prev.phase,
+                humanRacer: {
+                  ...prev.humanRacer,
+                  progress: liveProgress,
+                  wpm: liveWpm,
+                  accuracy: liveAcc,
+                  combo: nextSession.combo,
+                  turbo: isTurboActive(nextSession.combo),
+                  finishedRank: computedRank,
+                  finishTimeMs,
+                },
+              }
+            : null,
+        );
+        return;
+      }
+
+      if (firestoreRoom && user) {
+        // Optimistic UI update for 0ms animal responsiveness
+        setFirestoreHumans((prev) =>
+          prev.map((r) =>
+            r.id === user.uid
               ? {
                   ...r,
                   progress: liveProgress,
@@ -357,27 +604,42 @@ export default function App() {
                   accuracy: liveAcc,
                   combo: nextSession.combo,
                   turbo: isTurboActive(nextSession.combo),
+                  finishedRank: computedRank,
+                  finishTimeMs,
                 }
               : r,
           ),
-        };
-      });
+        );
 
-      sendWsMessage({
-        type: 'progress_update',
-        progress: liveProgress,
-        wpm: liveWpm,
-        accuracy: liveAcc,
-        combo: nextSession.combo,
-      });
+        // Throttle Firestore progress writes (~800ms) to conserve quota; always flush immediately on finish
+        if (isComplete || now - lastProgressSyncRef.current >= 800) {
+          lastProgressSyncRef.current = now;
+          void pushMyRacerProgress(firestoreRoom.roomCode, user.uid, {
+            progress: liveProgress,
+            wpm: liveWpm,
+            accuracy: liveAcc,
+            combo: nextSession.combo,
+            finishedRank: computedRank,
+            finishTimeMs,
+          });
+        }
+      }
     },
-    [paused, playerId, room, sendWsMessage, typingSession],
+    [
+      activePlayerId,
+      firestoreRoom,
+      localRace,
+      paused,
+      typingSession,
+      unifiedRoom,
+      user,
+    ],
   );
 
-  // Persist personal record when local player finishes
+  // Persist race outcome locally + to Firestore Leaderboard (when signed in)
   useEffect(() => {
-    if (!room || !playerId || outcomeSavedRef.current) return;
-    const me = room.racers.find((r) => r.id === playerId);
+    if (!unifiedRoom || outcomeSavedRef.current) return;
+    const me = unifiedRoom.racers.find((r) => r.id === activePlayerId);
     if (me && me.finishedRank !== null) {
       outcomeSavedRef.current = true;
       const updated = saveRaceOutcome(
@@ -387,20 +649,52 @@ export default function App() {
         me.animal,
       );
       setRecord(updated);
+
+      if (firestoreRoom && user) {
+        void saveLeaderboardScore({
+          user,
+          displayName: me.name,
+          animal: me.animal,
+          wpm: me.wpm,
+          accuracy: me.accuracy,
+          won: me.finishedRank === 1,
+        });
+      }
     }
-  }, [playerId, room]);
+  }, [activePlayerId, firestoreRoom, unifiedRoom, user]);
 
   const handleLeaveRoom = useCallback(() => {
-    sendWsMessage({ type: 'leave_room' });
-    setRoom(null);
+    if (firestoreRoom && user) {
+      void leaveFirestoreRoom(
+        firestoreRoom.roomCode,
+        user.uid,
+        firestoreRoom.hostId === user.uid,
+      );
+    }
+    setActiveRoomCode(null);
+    setFirestoreRoom(null);
+    setFirestoreHumans([]);
+    setLocalRace(null);
     setPaused(false);
     setErrorMessage(null);
-  }, [sendWsMessage]);
+  }, [firestoreRoom, user]);
 
   const handleRematch = useCallback(() => {
     setPaused(false);
-    sendWsMessage({ type: 'rematch', distance, language });
-  }, [distance, language, sendWsMessage]);
+    if (localRace) {
+      startLocalSoloRace();
+      return;
+    }
+    if (firestoreRoom && user) {
+      if (firestoreRoom.hostId === user.uid) {
+        void resetRacerForCountdown(firestoreRoom.roomCode, user.uid).then(() =>
+          hostStartRematch(firestoreRoom.roomCode, language, distance),
+        );
+      } else {
+        void resetRacerForCountdown(firestoreRoom.roomCode, user.uid);
+      }
+    }
+  }, [distance, firestoreRoom, language, localRace, startLocalSoloRace, user]);
 
   const effectiveElapsedMs = typingSession.startedAtMs
     ? Math.max(100, (typingSession.finishedAtMs ?? nowTick) - typingSession.startedAtMs)
@@ -413,13 +707,13 @@ export default function App() {
     typingSession.correctKeystrokes,
     typingSession.totalKeystrokes,
   );
-  const currentStanding =
-    room && playerId ? getPlayerStanding(room.racers, playerId) : 1;
+  const currentStanding = unifiedRoom
+    ? getPlayerStanding(unifiedRoom.racers, activePlayerId)
+    : 1;
 
   return (
     <main className="relative min-h-screen w-full bg-[#133E26] flex flex-col overflow-x-hidden">
-      {/* Title Screen: Live Canvas World Backdrop + Setup Overlay */}
-      {!room ? (
+      {!unifiedRoom ? (
         <div className="relative min-h-screen w-full flex flex-col">
           <div className="fixed inset-0 z-0">
             <RaceTrackCanvas
@@ -432,6 +726,11 @@ export default function App() {
           </div>
 
           <TitleScreen
+            user={user}
+            authReady={authReady}
+            onSignIn={() => void handleSignIn()}
+            onSignOut={() => void handleSignOut()}
+            onOpenLeaderboard={() => setShowLeaderboard(true)}
             playerName={playerName}
             onPlayerNameChange={setPlayerName}
             selectedAnimal={selectedAnimal}
@@ -447,44 +746,56 @@ export default function App() {
             errorMessage={errorMessage}
             connecting={connecting}
             record={record}
-            onStart={handleStart}
+            onStart={() => void handleStart()}
           />
+
+          {showLeaderboard && (
+            <LeaderboardModal
+              currentUid={user?.uid ?? null}
+              onClose={() => setShowLeaderboard(false)}
+            />
+          )}
         </div>
       ) : (
-        /* Active Race / Lobby Shell */
         <div className="flex-1 flex flex-col min-h-screen w-full">
-          {/* Top Animated Animal Racetrack (45%-55% of viewport) */}
           <div className="w-full h-[42vh] min-h-[250px] max-h-[430px] shrink-0 border-b-4 border-[#0E2B1A] shadow-lg">
             <RaceTrackCanvas
-              racers={room.racers}
-              localPlayerId={playerId}
-              phase={room.phase}
-              countdownSeconds={room.countdownSeconds}
+              racers={unifiedRoom.racers}
+              localPlayerId={activePlayerId}
+              phase={unifiedRoom.phase}
+              countdownSeconds={unifiedRoom.countdownSeconds}
             />
           </div>
 
-          {/* Lower Arena: Lobby Waiting Gate OR Typing Deck */}
           <div className="flex-1 flex flex-col justify-center bg-[#15452A] py-2">
-            {room.phase === 'lobby' ? (
+            {unifiedRoom.phase === 'lobby' && firestoreRoom && user ? (
               <LobbyModal
-                room={room}
-                localPlayerId={playerId}
+                room={unifiedRoom}
+                localPlayerId={user.uid}
                 onChangeAnimal={(animal) => {
                   setSelectedAnimal(animal);
-                  sendWsMessage({ type: 'update_racer', animal });
+                  void updateLobbyRacer(
+                    firestoreRoom.roomCode,
+                    user.uid,
+                    animal,
+                    playerName,
+                  );
                 }}
-                onStartRace={() => sendWsMessage({ type: 'start_race' })}
+                onStartRace={() => {
+                  const countdownSec = firestoreRoom.isPrivate ? 3 : 3;
+                  void hostStartCountdown(firestoreRoom.roomCode, countdownSec);
+                }}
                 onLeave={handleLeaveRoom}
               />
             ) : (
               <TypingArena
                 session={typingSession}
-                phase={room.phase}
-                countdownSeconds={room.countdownSeconds}
+                phase={unifiedRoom.phase}
+                countdownSeconds={unifiedRoom.countdownSeconds}
                 wpm={currentWpm}
                 accuracy={currentAccuracy}
                 standing={currentStanding}
-                totalRacers={room.racers.length}
+                totalRacers={unifiedRoom.racers.length}
                 muted={muted}
                 onToggleMute={() => setMuted((m) => !m)}
                 onPause={() => setPaused(true)}
@@ -494,7 +805,6 @@ export default function App() {
             )}
           </div>
 
-          {/* Pause Modal */}
           {paused && shellState === 'paused' && (
             <PauseModal
               onResume={() => setPaused(false)}
@@ -503,11 +813,10 @@ export default function App() {
             />
           )}
 
-          {/* Results Podium Modal */}
           {shellState === 'gameover' && (
             <ResultsModal
-              racers={room.racers}
-              localPlayerId={playerId}
+              racers={unifiedRoom.racers}
+              localPlayerId={activePlayerId}
               record={record}
               onRematch={handleRematch}
               onBackToMenu={handleLeaveRoom}
